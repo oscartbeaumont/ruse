@@ -145,6 +145,7 @@
 
 mod into_listener;
 mod serve;
+#[cfg(feature = "websocket")]
 mod ws;
 
 pub use into_listener::IntoListener;
