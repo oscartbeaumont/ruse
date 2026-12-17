@@ -1,0 +1,7 @@
+build
+target
+.cloudflare
+node_modules
+.wrangler
+.env
+.dev.vars

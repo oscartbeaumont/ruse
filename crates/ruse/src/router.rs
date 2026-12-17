@@ -1,0 +1,1096 @@
+use std::{fmt, future::Future, sync::Arc};
+
+use bytes::Bytes;
+use http::{
+    HeaderValue, Request as HttpRequest, Response as HttpResponse, StatusCode, header::ALLOW,
+};
+use serde::Serialize;
+
+use crate::{
+    Annotation, Annotations, Spawner,
+    body::{Body, BoxError},
+    codec::{self, DecodeError},
+    decode_error::{DecodeErrorResponse, DecodeErrors},
+    group::{Group, GroupInfo, SharedGroup},
+    handler::{BoxFuture, EndpointScope, ErasedEndpoint, Incoming, status_response},
+    layer::{self, ServerFuture, ServerLayer, ServerRequest},
+    method::Method,
+    middleware::{Complete, GroupDef},
+    prefix,
+    status::HttpStatus,
+    validate::{self, ValidationError},
+};
+
+/// A collection of endpoints.
+///
+/// Build one up with [`Router::with`], [`Router::group`],
+/// [`Router::merge`] and [`Router::nest`], optionally check it with
+/// [`Router::validate`], then call it with [`Router::handle`]. Adapters such as
+/// [`ruse-hyper`](https://docs.rs/ruse-hyper) and
+/// [`ruse-workers`](https://docs.rs/ruse-workers) do the last two steps for
+/// you.
+///
+/// `Router` has no runtime dependency: [`Router::handle`] takes an
+/// [`http::Request`](https://docs.rs/http/latest/http/request/struct.Request.html)
+/// with any [`http_body::Body`] and returns an `http::Response<Body>`, so
+/// tests and adapters can drive it directly. [`test::client`](crate::test::client)
+/// wraps it in the typed client for tests.
+///
+/// # Composition
+///
+/// Everything a router serves starts as an [`Endpoint`](crate::Endpoint)
+/// `const` and reaches the router along one of these paths:
+///
+/// ```text
+/// Endpoint ─handle─▶ ErasedEndpoint ───────────────────────────────▶ Router::with
+/// Endpoint<_, _, _, G> ─handle─▶ Handled<G> ─▶ Group<G> ───────────▶ Router::group
+/// Endpoint<_, _, _, G> ─handle─▶ Handled<G> ─▶ Group<G> ─▶ Api<A> ─▶ Api::into_router
+/// Router ─────────────────────────────────────────────────────────▶ Router::merge / nest
+/// ```
+///
+/// - An endpoint without a group becomes an [`ErasedEndpoint`] and goes
+///   straight into [`with`](Self::with).
+/// - A grouped endpoint becomes a [`Handled<G>`](crate::Handled), which only
+///   its [`Group<G>`](crate::Group) accepts, so the group's middleware can't
+///   be skipped. A group outside any API is added with
+///   [`group`](Self::group).
+/// - The groups of an API with middleware go through an [`Api<A>`](crate::Api),
+///   whose [`into_router`](crate::Api::into_router) is an ordinary router.
+/// - Routers combine with [`merge`](Self::merge) (same paths) and
+///   [`nest`](Self::nest) (under a prefix). The result is one flat list of
+///   endpoints, [`endpoints`](Self::endpoints), validated as a whole.
+///
+/// Finally an adapter serves the router, and the same endpoint `const`s call
+/// it through the typed [`client`](crate::client) and document it with
+/// [`ruse-openapi`](https://docs.rs/ruse-openapi).
+///
+/// # Prefixes
+///
+/// An endpoint's full path, [`ErasedEndpoint::path`], is built from the
+/// inside out:
+///
+/// 1. the path given to [`Endpoint::get`](crate::Endpoint::get) and the
+///    other constructors;
+/// 2. its own [`Endpoint::prefix`](crate::Endpoint::prefix);
+/// 3. its group's [`GroupDef::PREFIX`](crate::GroupDef::PREFIX);
+/// 4. each [`nest`](Self::nest) prefix, innermost first.
+///
+/// [`merge`](Self::merge), [`with`](Self::with) and [`group`](Self::group)
+/// add no prefix. A prefix must start with `/` and must not end with `/`;
+/// it is concatenated with the path, and a path of `/` becomes the prefix
+/// itself, so `nest("/users", ..)` with a `"/"` endpoint serves `/users`,
+/// never `/users/`. A prefix may declare `:name` parameters, which the
+/// endpoint's [`Path`](crate::Path) type must then include. An invalid
+/// prefix doesn't panic: [`validate`](Self::validate) reports it as
+/// [`InvalidPrefix`](crate::ValidationErrorKind::InvalidPrefix).
+///
+/// The client keys endpoints by the path their type determines (steps 1 to
+/// 3, [`ErasedEndpoint::endpoint_path`]), and
+/// [`Routes::of`](crate::client::Routes::of) maps it to the full path, so a
+/// client built from the router follows `nest` prefixes too.
+///
+/// # Examples
+///
+/// ```
+/// use ruse::{
+///     Endpoint, Group, GroupDef, NoPayload, Path, Responses, Router, client::Args, response,
+/// };
+///
+/// #[derive(serde::Deserialize, serde::Serialize, specta::Type)]
+/// struct UserPath {
+///     id: u32,
+/// }
+///
+/// #[derive(serde::Deserialize, serde::Serialize, specta::Type)]
+/// struct User {
+///     id: u32,
+/// }
+///
+/// struct Users;
+/// impl GroupDef for Users {
+///     const ID: &'static str = "users";
+///     const PREFIX: Option<&'static str> = Some("/users");
+///     type Api = ();
+///     type Middleware = ();
+/// }
+///
+/// const GET_USER: Endpoint<Path<UserPath>, response::Ok<User>, (), Users> =
+///     Endpoint::get("get", "/:id");
+/// const HEALTH: Endpoint = Endpoint::get("health", "/health");
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() {
+/// let users = Group::<Users>::new().with(GET_USER.handle(|req| async move {
+///     Ok(Responses::new(User { id: req.path.id }))
+/// }));
+///
+/// let v1 = Router::new().group(users);
+/// let router = Router::new()
+///     .with(HEALTH.handle(|_req| async { Ok(Responses::empty()) }))
+///     .nest("/v1", v1);
+///
+/// let paths: Vec<_> = router.endpoints().iter().map(|e| e.path()).collect();
+/// assert_eq!(paths, ["/health", "/v1/users/:id"]);
+/// assert_eq!(router.endpoints()[1].operation_id(), "users.get");
+///
+/// // The client resolves `GET_USER` to `/v1/users/7`.
+/// let client = ruse::test::client(router);
+/// let user = GET_USER
+///     .call(&client, Args::new(UserPath { id: 7 }, (), (), NoPayload))
+///     .await
+///     .unwrap()
+///     .take::<User, _>()
+///     .unwrap();
+/// assert_eq!(user.id, 7);
+/// # }
+/// ```
+pub struct Router {
+    endpoints: Vec<ErasedEndpoint>,
+    decode_error: Option<DecodeErrorResponse>,
+    annotations: Annotations,
+    fallbacks: Vec<FallbackEntry>,
+    invalid_prefixes: Vec<&'static str>,
+    layers: Vec<Arc<dyn ServerLayer>>,
+}
+
+impl Default for Router {
+    fn default() -> Self {
+        Self {
+            endpoints: Vec::new(),
+            decode_error: None,
+            annotations: Annotations::EMPTY,
+            fallbacks: Vec::new(),
+            invalid_prefixes: Vec::new(),
+            layers: Vec::new(),
+        }
+    }
+}
+
+impl Router {
+    /// Creates an empty router.
+    ///
+    /// An empty router answers every request with `404`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds an endpoint.
+    ///
+    /// `endpoint` is what [`Endpoint::handle`](crate::Endpoint::handle)
+    /// returns for an endpoint without a group. When several endpoints'
+    /// patterns match a path, the most specific wins: a static segment beats
+    /// a `:param`, compared from the left, so `/users/me` is matched before
+    /// `/users/:id` whichever was added first. Two endpoints with the same
+    /// method and path fail [`validate`](Self::validate). Layers already added with [`layer`](Self::layer)
+    /// apply to it too.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ruse::{Endpoint, Responses, Router};
+    ///
+    /// const PING: Endpoint = Endpoint::get("ping", "/ping");
+    ///
+    /// let router = Router::new().with(PING.handle(|_req| async { Ok(Responses::empty()) }));
+    /// assert_eq!(router.endpoints().len(), 1);
+    /// ```
+    #[must_use]
+    pub fn with(mut self, mut endpoint: ErasedEndpoint) -> Self {
+        self.wrap_endpoint(&mut endpoint);
+        self.endpoints.push(endpoint);
+        self
+    }
+
+    /// Adds every endpoint in `group` after this router's own.
+    ///
+    /// The group's endpoint defaults, state, decode error replacement and
+    /// layers are applied when it's added, so builder order inside the group
+    /// doesn't matter. Only a group with every layer supplied and no API
+    /// (`type Api = ()`) can be added here; a group of an API goes through
+    /// [`Api::group`](crate::Api::group).
+    ///
+    /// The group's [`GroupDef::PREFIX`](crate::GroupDef::PREFIX) is already
+    /// part of each endpoint's path, so `group` adds no prefix of its own.
+    /// See [`Group`](crate::Group) for an example.
+    ///
+    /// # Compile errors
+    ///
+    /// A group with a middleware that has no layer yet isn't accepted.
+    /// Supply it with [`Group::middleware`](crate::Group::middleware) or
+    /// [`Group::state`](crate::Group::state):
+    ///
+    /// ```compile_fail
+    /// use ruse::{Group, GroupDef, Provide, Router};
+    ///
+    /// #[derive(Clone)]
+    /// struct AppState;
+    ///
+    /// struct Users;
+    /// impl GroupDef for Users {
+    ///     const ID: &'static str = "users";
+    ///     type Api = ();
+    ///     type Middleware = (Provide<AppState>,);
+    /// }
+    ///
+    /// // Missing `.state(AppState)`.
+    /// let router = Router::new().group(Group::<Users>::new());
+    /// ```
+    #[must_use]
+    pub fn group<G, Missing>(self, group: Group<G, Missing>) -> Self
+    where
+        G: GroupDef<Api = ()>,
+        Missing: Complete,
+    {
+        let (info, endpoints) = group.into_parts();
+        self.group_parts(info, endpoints)
+    }
+
+    /// Adds a resolved group's endpoints.
+    pub(crate) fn group_parts(mut self, info: GroupInfo, endpoints: Vec<ErasedEndpoint>) -> Self {
+        let info: SharedGroup = Arc::new(info);
+        let uninterruptible = info.uninterruptible();
+        for mut endpoint in endpoints {
+            endpoint.set_group(Arc::clone(&info));
+            if uninterruptible {
+                endpoint.set_uninterruptible(true);
+            }
+            self.wrap_endpoint(&mut endpoint);
+            self.endpoints.push(endpoint);
+        }
+        self
+    }
+
+    /// Adds every endpoint from `other` after this router's own.
+    ///
+    /// `other`'s router-level annotations, decode error default and state
+    /// become a merged scope on its endpoints only. This router's own
+    /// endpoints are unaffected, and this router's own defaults are used by
+    /// `other`'s endpoints only when `other` declared none.
+    ///
+    /// Validation still runs across the whole result, so duplicate operation
+    /// ids and routes are rejected just as if they had been added with
+    /// [`with`](Self::with). A root fallback in `other` is kept at this
+    /// router's root; two fallbacks at the same prefix fail validation.
+    ///
+    /// `other`'s [layers](Self::layer) keep wrapping its own endpoints, and
+    /// this router's layers wrap them as well. `other`'s layers no longer
+    /// see requests that match none of its endpoints.
+    ///
+    /// Use `merge` to assemble an application from routers built by
+    /// separate modules or crates, such as
+    /// `ruse_openapi::scalar::docs`, without changing their paths.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ruse::{Endpoint, Responses, Router};
+    ///
+    /// const HEALTH: Endpoint = Endpoint::get("health", "/health");
+    /// const METRICS: Endpoint = Endpoint::get("metrics", "/metrics");
+    ///
+    /// let ops = Router::new().with(METRICS.handle(|_req| async { Ok(Responses::empty()) }));
+    /// let router = Router::new()
+    ///     .with(HEALTH.handle(|_req| async { Ok(Responses::empty()) }))
+    ///     .merge(ops);
+    ///
+    /// let paths: Vec<_> = router.endpoints().iter().map(|e| e.path()).collect();
+    /// assert_eq!(paths, ["/health", "/metrics"]);
+    /// ```
+    #[must_use]
+    pub fn merge(self, other: Self) -> Self {
+        self.adopt(other, None)
+    }
+
+    /// Adds every endpoint from `other`, prefixed by `prefix`.
+    ///
+    /// Works like [`merge`](Self::merge), and also prefixes each endpoint's
+    /// path and each fallback's scope. A fallback under the prefix receives
+    /// request paths relative to it, so `/v1/users` reaches it as `/users`.
+    /// The prefix must start with `/` and must not end with `/`; an invalid
+    /// one is reported by validation. Nesting composes: a router nested
+    /// under `/v1` that itself nested another under `/admin` serves the
+    /// latter under `/v1/admin`. See [Prefixes](Self#prefixes) for every
+    /// rule.
+    ///
+    /// The endpoints keep their identifiers, so nesting the same router twice
+    /// fails validation with a duplicate identifier.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ruse::{Body, Endpoint, Path, Responses, Router, StatusCode, response};
+    ///
+    /// #[derive(serde::Deserialize, serde::Serialize, specta::Type)]
+    /// struct UserPath {
+    ///     id: u32,
+    /// }
+    ///
+    /// const GET_USER: Endpoint<Path<UserPath>, response::Ok<u32>> =
+    ///     Endpoint::get("getUser", "/users/:id");
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// let api = Router::new()
+    ///     .with(GET_USER.handle(|req| async move { Ok(Responses::new(req.path.id)) }));
+    /// let router = Router::new().nest("/v1", api);
+    /// assert_eq!(router.endpoints()[0].path(), "/v1/users/:id");
+    ///
+    /// let get = |uri| http::Request::get(uri).body(Body::empty()).unwrap();
+    /// assert_eq!(router.handle(get("/v1/users/7")).await.status(), StatusCode::OK);
+    /// assert_eq!(router.handle(get("/users/7")).await.status(), StatusCode::NOT_FOUND);
+    ///
+    /// // An invalid prefix is reported by validation.
+    /// let invalid = Router::new().nest("v1/", Router::new());
+    /// let error = invalid.validate().unwrap_err();
+    /// assert_eq!(error.kind(), ruse::ValidationErrorKind::InvalidPrefix);
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn nest(self, prefix: &'static str, other: Self) -> Self {
+        let mut router = self.adopt(other, Some(prefix));
+        if !prefix::is_valid(prefix) {
+            router.invalid_prefixes.push(prefix);
+        }
+        router
+    }
+
+    /// Adds a handler for paths no endpoint matches.
+    ///
+    /// The handler is called instead of the `404` for an unmatched path.
+    /// A path that matches an endpoint with another method still answers
+    /// `405` as usual, and the fallback isn't part of `OpenAPI`.
+    ///
+    /// A fallback added here applies at this router's root. When the router
+    /// is [nested](Self::nest), its fallbacks move under the prefix; when it's
+    /// [merged](Self::merge), they keep their scopes. The longest matching
+    /// prefix wins, and two fallbacks at the same prefix fail validation. A
+    /// fallback receives the request path with its scope's prefix removed,
+    /// while the query string is preserved.
+    ///
+    /// The handler gets the whole untyped request, body included, and its
+    /// response is sent as it is. Use it for a custom `404` page or to hand
+    /// unmatched paths to another service; use [`Raw`](crate::Raw) for a
+    /// typed endpoint that takes an undecoded body instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ruse::{Body, Endpoint, Responses, Router, StatusCode};
+    ///
+    /// const PING: Endpoint = Endpoint::get("adminPing", "/ping");
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// let admin = Router::new()
+    ///     .with(PING.handle(|_req| async { Ok(Responses::empty()) }))
+    ///     // Sees `/admin/missing?x=1` as `/missing?x=1`.
+    ///     .fallback(|req| async move {
+    ///         let mut response = http::Response::new(Body::from(req.uri().to_string()));
+    ///         *response.status_mut() = StatusCode::NOT_FOUND;
+    ///         response
+    ///     });
+    ///
+    /// let router = Router::new().nest("/admin", admin).fallback(|_req| async {
+    ///     let mut response = http::Response::new(Body::from("not found"));
+    ///     *response.status_mut() = StatusCode::NOT_FOUND;
+    ///     response
+    /// });
+    ///
+    /// let get = |uri| http::Request::get(uri).body(Body::empty()).unwrap();
+    /// let nested = router.handle(get("/admin/missing?x=1")).await;
+    /// assert_eq!(nested.into_body().collect().await.unwrap(), "/missing?x=1");
+    /// let root = router.handle(get("/elsewhere")).await;
+    /// assert_eq!(root.into_body().collect().await.unwrap(), "not found");
+    ///
+    /// // A known path with another method is still a `405`.
+    /// let post = http::Request::post("/admin/ping").body(Body::empty()).unwrap();
+    /// assert_eq!(router.handle(post).await.status(), StatusCode::METHOD_NOT_ALLOWED);
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn fallback<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(HttpRequest<Body>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = HttpResponse<Body>> + Send + 'static,
+    {
+        self.fallbacks.push(FallbackEntry {
+            prefix: String::new(),
+            handler: Arc::new(FallbackHandler { handler }),
+        });
+        self
+    }
+
+    /// Attaches an annotation to the router itself.
+    ///
+    /// Router annotations describe the router or the document it generates,
+    /// so they aren't copied onto its endpoints. They become a merged scope
+    /// on every endpoint when this router is merged or nested into another
+    /// one.
+    ///
+    /// A later annotation with the same key replaces an earlier one for
+    /// single-valued keys.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ruse::Router;
+    /// use ruse_openapi::OpenAPI;
+    ///
+    /// let router = Router::new().annotate(OpenAPI::Description("The users service"));
+    /// assert_eq!(router.annotations().iter().count(), 1);
+    /// ```
+    #[must_use]
+    pub fn annotate(mut self, annotation: Annotation) -> Self {
+        self.annotations = self.annotations.push(annotation);
+        self
+    }
+
+    /// The router's own annotations, attached with
+    /// [`annotate`](Self::annotate).
+    pub fn annotations(&self) -> Annotations {
+        self.annotations
+    }
+
+    /// Adds a server-only layer around every request this router handles.
+    ///
+    /// Layers are for behaviour the server observes, such as tracing and
+    /// logging: they never appear in an endpoint's type, the client or the
+    /// `OpenAPI` document. The layer receives the matched endpoint, the
+    /// request metadata and the rest of the pipeline as a future, and returns
+    /// the future to run. See [`ServerLayer`](crate::ServerLayer).
+    ///
+    /// A layer applies to every endpoint of this router whatever the builder
+    /// order, and to this router's `404`, `405` and fallback responses. The
+    /// last layer added is the outermost. When a router is merged or nested,
+    /// its layers wrap only its own endpoints; the outer router's layers wrap
+    /// everything it handles.
+    ///
+    /// [`ruse-tracing`](https://docs.rs/ruse-tracing) provides a layer that
+    /// opens one [`tracing`](https://docs.rs/tracing) span per request.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ruse::{
+    ///     Body, Endpoint, ErasedEndpoint, Responses, Router, ServerFuture, ServerLayer,
+    ///     ServerRequest,
+    /// };
+    ///
+    /// /// Tags every response with the endpoint that produced it.
+    /// struct Served;
+    ///
+    /// impl ServerLayer for Served {
+    ///     fn wrap(
+    ///         &self,
+    ///         endpoint: Option<&ErasedEndpoint>,
+    ///         _request: &ServerRequest,
+    ///         next: ServerFuture,
+    ///     ) -> ServerFuture {
+    ///         let id = endpoint.map_or("none", |endpoint| endpoint.id());
+    ///         Box::pin(async move {
+    ///             let mut response = next.await;
+    ///             response.headers_mut().insert("x-served-by", id.parse().unwrap());
+    ///             response
+    ///         })
+    ///     }
+    /// }
+    ///
+    /// const PING: Endpoint = Endpoint::get("ping", "/ping");
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// let router = Router::new()
+    ///     .with(PING.handle(|_req| async { Ok(Responses::empty()) }))
+    ///     .layer(Served);
+    ///
+    /// let get = |uri| http::Request::get(uri).body(Body::empty()).unwrap();
+    /// let ping = router.handle(get("/ping")).await;
+    /// assert_eq!(ping.headers()["x-served-by"], "ping");
+    /// // The layer wraps the `404` too.
+    /// let missing = router.handle(get("/missing")).await;
+    /// assert_eq!(missing.headers()["x-served-by"], "none");
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn layer<L: ServerLayer>(mut self, layer: L) -> Self {
+        let layer: Arc<dyn ServerLayer> = Arc::new(layer);
+        for endpoint in &mut self.endpoints {
+            endpoint.push_layer(Arc::clone(&layer));
+        }
+        self.layers.push(layer);
+        self
+    }
+
+    /// Replaces the default `400 DecodeError` response for every endpoint
+    /// that doesn't set its own.
+    ///
+    /// `T` is built from the [`DecodeError`] and sent as JSON with `T`'s
+    /// [`HttpStatus`] status, for example a `422` validation error.
+    ///
+    /// The default is resolved when the router handles a request, so it also
+    /// applies to endpoints added before this call. More specific defaults
+    /// win: an endpoint's own
+    /// [`Endpoint::on_decode_error`](crate::Endpoint::on_decode_error), its
+    /// group's, then a merged or nested router's. `413` and `415` are
+    /// unaffected.
+    ///
+    /// Each endpoint the default applies to must declare the replacement in
+    /// its `Err`, like the endpoint's own. A client can otherwise not tell
+    /// what the status and body mean, and validation rejects the router.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ruse::{
+    ///     Body, DecodeError, Endpoint, HttpStatus, Path, Responses, Router, StatusCode, response,
+    /// };
+    ///
+    /// #[derive(serde::Deserialize, serde::Serialize, specta::Type)]
+    /// struct UserPath {
+    ///     id: u32,
+    /// }
+    ///
+    /// #[derive(serde::Deserialize, serde::Serialize, specta::Type)]
+    /// struct ValidationError {
+    ///     message: String,
+    /// }
+    ///
+    /// impl HttpStatus for ValidationError {
+    ///     const STATUS: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
+    /// }
+    ///
+    /// impl From<DecodeError> for ValidationError {
+    ///     fn from(error: DecodeError) -> Self {
+    ///         Self { message: error.message }
+    ///     }
+    /// }
+    ///
+    /// const GET_USER: Endpoint<Path<UserPath>, response::Ok<u32>, response::Of<ValidationError>> =
+    ///     Endpoint::get("getUser", "/users/:id");
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// let router = Router::new()
+    ///     .with(GET_USER.handle(|req| async move { Ok(Responses::new(req.path.id)) }))
+    ///     .on_decode_error::<ValidationError>();
+    /// router.validate().unwrap();
+    ///
+    /// let request = http::Request::get("/users/abc").body(Body::empty()).unwrap();
+    /// let response = router.handle(request).await;
+    /// assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn on_decode_error<T>(self) -> Self
+    where
+        T: From<DecodeError> + Serialize + specta::Type + HttpStatus + Send + 'static,
+    {
+        Self {
+            decode_error: Some(DecodeErrorResponse::new::<T>()),
+            ..self
+        }
+    }
+
+    /// The decode failure replacement that applies to `endpoint`.
+    ///
+    /// This is the endpoint's own declaration, its group's, a merged or
+    /// nested router's, then this router's default. Use it to document a
+    /// router the way [`handle`](Self::handle) serves it.
+    pub fn on_decode_error_for(&self, endpoint: &ErasedEndpoint) -> Option<DecodeErrorResponse> {
+        endpoint.local_decode_error().or(self.decode_error)
+    }
+
+    /// The endpoints in the order they were added.
+    ///
+    /// The runtime metadata of each endpoint is available here, which is what
+    /// [`ruse-openapi`](https://docs.rs/ruse-openapi) uses to generate a
+    /// document. Endpoints from groups, merged and nested routers are listed
+    /// with their final paths; fallbacks aren't endpoints and aren't listed.
+    pub fn endpoints(&self) -> &[ErasedEndpoint] {
+        &self.endpoints
+    }
+
+    /// Checks every endpoint and the router as a whole.
+    ///
+    /// The rules are listed in [`ValidationErrorKind`](crate::ValidationErrorKind):
+    /// for example path parameters that don't match the path type, a payload
+    /// on a `GET`, a status declared twice, duplicate identifiers or routes,
+    /// an invalid prefix and an undeclared decode error replacement. Most
+    /// type-level mistakes fail to compile; these are the rules that depend
+    /// on runtime metadata such as paths and methods.
+    ///
+    /// [`ruse_hyper::serve`](https://docs.rs/ruse-hyper),
+    /// [`ruse_openapi::generate`](https://docs.rs/ruse-openapi) and
+    /// [`test::client`](crate::test::client) call this too, so an invalid
+    /// router is never served. [`handle`](Self::handle) doesn't, and answers
+    /// an invalid router as well as it can.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first rule broken, as a
+    /// [`ValidationError`](crate::ValidationError) naming the endpoint.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ruse::{Endpoint, Responses, Router, ValidationErrorKind};
+    ///
+    /// const PING: Endpoint = Endpoint::get("ping", "/ping");
+    /// const PONG: Endpoint = Endpoint::get("ping", "/pong");
+    ///
+    /// let router = Router::new()
+    ///     .with(PING.handle(|_req| async { Ok(Responses::empty()) }))
+    ///     .with(PONG.handle(|_req| async { Ok(Responses::empty()) }));
+    ///
+    /// let error = router.validate().unwrap_err();
+    /// assert_eq!(error.kind(), ValidationErrorKind::DuplicateIdentifier);
+    /// ```
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        let fallbacks = self
+            .fallbacks
+            .iter()
+            .map(|fallback| fallback.prefix.as_str())
+            .collect::<Vec<_>>();
+        validate::validate(
+            &self.endpoints,
+            self.decode_error,
+            &fallbacks,
+            &self.invalid_prefixes,
+        )
+    }
+
+    /// Routes a request and returns its response.
+    ///
+    /// The request body is only read if the matched endpoint takes a
+    /// payload, and only as far as the payload needs: buffered payloads are
+    /// read up to their limit, streamed ones by the handler. The response
+    /// body may be a stream. Nothing here performs I/O itself.
+    ///
+    /// An unknown path responds `404` unless a
+    /// [fallback](Self::fallback) covers it, and a known path with the wrong
+    /// method responds `405` with an `Allow` header.
+    ///
+    /// A WebSocket response carries a [`ws::OnUpgrade`](crate::ws::OnUpgrade)
+    /// extension. The adapter finishes the handshake and runs it.
+    ///
+    /// A `HEAD` response keeps its status and headers but loses its body,
+    /// which RFC 9110 §9.3.2 requires. Neither a `Content-Length` nor the
+    /// body is invented for it.
+    ///
+    /// A `HEAD` request for a path whose only route is a `GET` is served by
+    /// that `GET` endpoint, again as RFC 9110 §9.3.2 allows; an explicit
+    /// `HEAD` endpoint on the same path wins. This implicit route doesn't
+    /// appear in `OpenAPI`. A `405` lists `HEAD` in its `Allow` wherever a
+    /// `GET` is allowed.
+    ///
+    /// [Layers](Self::layer) wrap the matched endpoint, or the `404`, `405`
+    /// or fallback response. An
+    /// [uninterruptible](crate::Endpoint::uninterruptible) endpoint is run
+    /// through the request's [`Spawner`], if it has one. Features that wait,
+    /// such as [`Sse::keep_alive`](crate::Sse::keep_alive), read a
+    /// [`Timer`](crate::Timer) from the request's extensions; an adapter
+    /// inserts both, and a caller driving the router directly can too.
+    ///
+    /// Other status codes come from the endpoint: `400` (or an
+    /// [`on_decode_error`](Self::on_decode_error) replacement) when a part
+    /// fails to decode, `413` when a buffered payload exceeds its limit,
+    /// `415` when the content type isn't one the payload accepts, and `500`
+    /// when a response can't be encoded or a middleware has no layer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ruse::{Body, Endpoint, Responses, Router, StatusCode, response};
+    ///
+    /// const HELLO: Endpoint<(), response::Ok<String>> = Endpoint::get("hello", "/hello");
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// let router = Router::new()
+    ///     .with(HELLO.handle(|_req| async { Ok(Responses::new("hi".to_owned())) }));
+    ///
+    /// let get = |uri| http::Request::get(uri).body(Body::empty()).unwrap();
+    ///
+    /// let response = router.handle(get("/hello")).await;
+    /// assert_eq!(response.status(), StatusCode::OK);
+    /// assert_eq!(response.into_body().collect().await.unwrap(), "\"hi\"");
+    ///
+    /// // `HEAD` is served by the `GET` endpoint, without a body.
+    /// let head = http::Request::head("/hello").body(Body::empty()).unwrap();
+    /// let response = router.handle(head).await;
+    /// assert_eq!(response.status(), StatusCode::OK);
+    /// assert!(response.into_body().collect().await.unwrap().is_empty());
+    ///
+    /// let delete = http::Request::delete("/hello").body(Body::empty()).unwrap();
+    /// let response = router.handle(delete).await;
+    /// assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    /// assert_eq!(response.headers()["allow"], "GET, HEAD");
+    ///
+    /// assert_eq!(router.handle(get("/nope")).await.status(), StatusCode::NOT_FOUND);
+    /// # }
+    /// ```
+    pub async fn handle<B>(&self, request: HttpRequest<B>) -> HttpResponse<Body>
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<BoxError>,
+    {
+        let (parts, body) = request.into_parts();
+        let method = Method::from_http(&parts.method);
+        let path = parts.uri.path();
+        let spawner = parts.extensions.get::<Spawner>().cloned();
+
+        // When several patterns match, the most specific one wins: a static
+        // segment beats a parameter, compared segment by segment from the
+        // left, so `/users/me` wins over `/users/:id` whatever the order the
+        // endpoints were added in.
+        let mut matched: Option<Match<'_>> = None;
+        // A `HEAD` request with no explicit `HEAD` endpoint is served by the
+        // matching `GET` one, as RFC 9110 §9.3.2 allows. An explicit `HEAD`
+        // endpoint always wins.
+        let mut implicit_head: Option<Match<'_>> = None;
+        let mut allowed = Vec::new();
+        for endpoint in &self.endpoints {
+            let Some(params) = match_path(endpoint.path(), path) else {
+                continue;
+            };
+            if Some(endpoint.method()) == method {
+                Match::keep_most_specific(&mut matched, endpoint, params);
+                continue;
+            }
+            if method == Some(Method::Head) && endpoint.method() == Method::Get {
+                Match::keep_most_specific(&mut implicit_head, endpoint, params);
+            } else if !allowed.contains(&endpoint.method()) {
+                allowed.push(endpoint.method());
+            }
+            // `HEAD` is allowed wherever `GET` is, implicitly or explicitly.
+            if endpoint.method() == Method::Get && !allowed.contains(&Method::Head) {
+                allowed.push(Method::Head);
+            }
+        }
+
+        if let Some(Match {
+            endpoint, params, ..
+        }) = matched.or(implicit_head)
+        {
+            // Only a layered request pays for the metadata copy.
+            let metadata = (!endpoint.layers().is_empty()).then(|| ServerRequest::new(&parts));
+            let raw = Incoming {
+                path_params: params,
+                parts,
+                body: Body::new(body),
+            };
+            let decode_errors = DecodeErrors::new(self.on_decode_error_for(endpoint));
+            let response = endpoint.call(raw, decode_errors);
+            let response = match &metadata {
+                Some(metadata) => {
+                    layer::wrap(endpoint.layers(), Some(endpoint), metadata, response)
+                }
+                None => response,
+            };
+            let response = detach(response, endpoint.is_uninterruptible(), spawner).await;
+            return for_head(response, method);
+        }
+
+        let metadata = (!self.layers.is_empty()).then(|| ServerRequest::new(&parts));
+        let response: ServerFuture = if allowed.is_empty() {
+            if let Some(fallback) = self.fallback_for(path) {
+                let handler = Arc::clone(&fallback.handler);
+                let prefix = fallback.prefix.clone();
+                Box::pin(async move {
+                    let mut parts = parts;
+                    if !prefix.is_empty() {
+                        parts.uri = relative_uri(&parts.uri, &prefix);
+                    }
+                    handler
+                        .call(HttpRequest::from_parts(parts, Body::new(body)))
+                        .await
+                })
+            } else {
+                Box::pin(async { status_response(StatusCode::NOT_FOUND) })
+            }
+        } else {
+            Box::pin(async move { method_not_allowed(&allowed) })
+        };
+        let response = match &metadata {
+            Some(metadata) => layer::wrap(&self.layers, None, metadata, response),
+            None => response,
+        };
+        for_head(response.await, method)
+    }
+
+    /// Prepends this router's layers to an endpoint it adds or adopts.
+    ///
+    /// Endpoints store their layers oldest first. Appending in builder order
+    /// leaves the most recently added layer outermost, which is the order
+    /// `Router::layer` maintains for endpoints that already exist.
+    fn wrap_endpoint(&self, endpoint: &mut ErasedEndpoint) {
+        for layer in &self.layers {
+            endpoint.push_layer(Arc::clone(layer));
+        }
+    }
+
+    /// Adds `other`'s endpoints and fallbacks, optionally under a prefix.
+    fn adopt(mut self, other: Self, prefix: Option<&'static str>) -> Self {
+        let Self {
+            endpoints,
+            decode_error,
+            annotations,
+            fallbacks,
+            invalid_prefixes,
+            layers: _,
+        } = other;
+        let scope = Arc::new(EndpointScope {
+            annotations,
+            decode_error,
+        });
+        for mut endpoint in endpoints {
+            if let Some(prefix) = prefix {
+                endpoint.prepend_prefix(prefix);
+            }
+            endpoint.push_scope(Arc::clone(&scope));
+            self.wrap_endpoint(&mut endpoint);
+            self.endpoints.push(endpoint);
+        }
+        for mut fallback in fallbacks {
+            if let Some(prefix) = prefix {
+                fallback.prefix = prefix::join(prefix, &fallback.prefix);
+            }
+            self.fallbacks.push(fallback);
+        }
+        self.invalid_prefixes.extend(invalid_prefixes);
+        self
+    }
+
+    /// The fallback with the longest prefix that covers `path`.
+    fn fallback_for(&self, path: &str) -> Option<&FallbackEntry> {
+        self.fallbacks
+            .iter()
+            .filter(|fallback| path_under(path, &fallback.prefix))
+            .max_by_key(|fallback| fallback.prefix.len())
+    }
+}
+
+impl fmt::Debug for Router {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Router")
+            .field("endpoints", &self.endpoints)
+            .field("decode_error", &self.decode_error)
+            .field("annotations", &self.annotations)
+            .field("fallbacks", &self.fallbacks)
+            .field("invalid_prefixes", &self.invalid_prefixes)
+            .field("layers", &self.layers.len())
+            .finish()
+    }
+}
+
+/// A custom handler for unmatched paths.
+trait Fallback: Send + Sync + 'static {
+    fn call(&self, request: HttpRequest<Body>) -> BoxFuture<HttpResponse<Body>>;
+}
+
+struct FallbackHandler<F> {
+    handler: F,
+}
+
+impl<F, Fut> Fallback for FallbackHandler<F>
+where
+    F: Fn(HttpRequest<Body>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = HttpResponse<Body>> + Send + 'static,
+{
+    fn call(&self, request: HttpRequest<Body>) -> BoxFuture<HttpResponse<Body>> {
+        Box::pin((self.handler)(request))
+    }
+}
+
+/// A fallback and the path prefix it applies under.
+struct FallbackEntry {
+    /// Empty for the router's root.
+    prefix: String,
+    handler: Arc<dyn Fallback>,
+}
+
+impl fmt::Debug for FallbackEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FallbackEntry")
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Drops the body of a `HEAD` response, keeping its status and headers.
+///
+/// The headers are the ones the response would carry for a `GET`, including
+/// any `Content-Length` an encoder set. One is never invented from the body.
+fn for_head(mut response: HttpResponse<Body>, method: Option<Method>) -> HttpResponse<Body> {
+    if method == Some(Method::Head) {
+        *response.body_mut() = Body::empty();
+    }
+    response
+}
+
+/// Whether `path` is `prefix` itself or below it.
+///
+/// The prefix is matched segment by segment, so a nested fallback under a
+/// prefix that declares `:params`, such as `/org/:org`, covers
+/// `/org/acme/..` like the routes under it do.
+fn path_under(path: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let mut path_segments = path.trim_start_matches('/').split('/');
+    for segment in prefix.trim_start_matches('/').split('/') {
+        let Some(path_segment) = path_segments.next() else {
+            return false;
+        };
+        if segment.strip_prefix(':').is_some() {
+            if path_segment.is_empty() {
+                return false;
+            }
+        } else if segment != path_segment {
+            return false;
+        }
+    }
+    true
+}
+
+/// Removes the scope `prefix` from `uri`'s path, keeping its query string.
+///
+/// The prefix has already matched the path through [`path_under`].
+fn relative_uri(uri: &http::Uri, prefix: &str) -> http::Uri {
+    let prefix = prefix.trim_start_matches('/');
+    if prefix.is_empty() {
+        return uri.clone();
+    }
+
+    let depth = prefix.split('/').count();
+    let rest = uri
+        .path()
+        .trim_start_matches('/')
+        .splitn(depth + 1, '/')
+        .nth(depth)
+        .unwrap_or("");
+    let path = if rest.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{rest}")
+    };
+    let path_and_query = match uri.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path,
+    };
+    let Ok(path_and_query) = path_and_query.parse::<http::uri::PathAndQuery>() else {
+        return uri.clone();
+    };
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(path_and_query);
+    http::Uri::from_parts(parts).unwrap_or_else(|_| uri.clone())
+}
+
+/// An endpoint whose pattern matched the request path.
+struct Match<'a> {
+    endpoint: &'a ErasedEndpoint,
+    params: Vec<(String, String)>,
+    specificity: Vec<bool>,
+}
+
+impl<'a> Match<'a> {
+    /// Replaces `best` with this endpoint if its pattern is more specific.
+    ///
+    /// Two matching patterns have the same number of segments, so comparing
+    /// their "is static" flags lexicographically ranks the one whose first
+    /// differing segment is static higher. Equal patterns are duplicate
+    /// routes, which validation rejects; the first one added is kept.
+    fn keep_most_specific(
+        best: &mut Option<Self>,
+        endpoint: &'a ErasedEndpoint,
+        params: Vec<(String, String)>,
+    ) {
+        let specificity = specificity(endpoint.path());
+        if best
+            .as_ref()
+            .is_none_or(|best| specificity > best.specificity)
+        {
+            *best = Some(Self {
+                endpoint,
+                params,
+                specificity,
+            });
+        }
+    }
+}
+
+/// Whether each segment of a pattern is static rather than a `:param`.
+fn specificity(pattern: &str) -> Vec<bool> {
+    pattern
+        .trim_start_matches('/')
+        .split('/')
+        .map(|segment| !segment.starts_with(':'))
+        .collect()
+}
+
+fn match_path(pattern: &str, path: &str) -> Option<Vec<(String, String)>> {
+    let pattern_segments = pattern
+        .trim_start_matches('/')
+        .split('/')
+        .collect::<Vec<_>>();
+    let path_segments = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
+    if pattern_segments.len() != path_segments.len() {
+        return None;
+    }
+
+    let mut params = Vec::new();
+    for (pattern_segment, path_segment) in pattern_segments.iter().zip(path_segments) {
+        if let Some(name) = pattern_segment.strip_prefix(':') {
+            // A path parameter is one non-empty segment: `/users/` doesn't
+            // match `/users/:slug` and `/` doesn't match `/:slug`.
+            if path_segment.is_empty() {
+                return None;
+            }
+            params.push((name.to_owned(), codec::path_decode(path_segment)));
+        } else if *pattern_segment != path_segment {
+            return None;
+        }
+    }
+    Some(params)
+}
+
+/// Runs an uninterruptible endpoint's response future through the spawner.
+///
+/// The spawned task owns the handler work, so dropping the future returned by
+/// [`Router::handle`] — which is what an adapter does when the client
+/// disconnects — only drops the oneshot receiver. Without a spawner, or for an
+/// interruptible endpoint, the future runs inline as usual.
+async fn detach(
+    response: ServerFuture,
+    uninterruptible: bool,
+    spawner: Option<Spawner>,
+) -> HttpResponse<Body> {
+    let Some(spawner) = spawner.filter(|_| uninterruptible) else {
+        return response.await;
+    };
+
+    let (sender, receiver) = futures_channel::oneshot::channel();
+    spawner.spawn(Box::pin(async move {
+        // The receiver is gone when the client disconnected; the work still
+        // runs to completion.
+        let _ = sender.send(response.await);
+    }));
+
+    match receiver.await {
+        Ok(response) => response,
+        // The spawned task panicked or released its sender without a response.
+        Err(_) => status_response(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+fn method_not_allowed(allowed: &[Method]) -> HttpResponse<Body> {
+    let value = allowed
+        .iter()
+        .map(|method| method.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut response = status_response(StatusCode::METHOD_NOT_ALLOWED);
+    if let Ok(value) = HeaderValue::from_str(&value) {
+        response.headers_mut().insert(ALLOW, value);
+    }
+    response
+}
