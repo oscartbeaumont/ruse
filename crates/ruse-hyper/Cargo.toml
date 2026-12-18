@@ -1,0 +1,39 @@
+[package]
+name = "ruse-hyper"
+description = "Hyper adapter for Ruse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["websocket"]
+websocket = ["dep:tokio-tungstenite"]
+
+[dependencies]
+ruse.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util.workspace = true
+futures-core.workspace = true
+futures-sink.workspace = true
+futures-util = { workspace = true, features = ["alloc"] }
+tokio-tungstenite = { workspace = true, optional = true }
+
+[dev-dependencies]
+futures-util = { workspace = true, features = ["sink"] }
+tokio-tungstenite = { workspace = true, features = ["connect"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thread", "sync"] }
+serde = { workspace = true, features = ["derive"] }
+specta = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

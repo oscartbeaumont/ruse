@@ -1,0 +1,31 @@
+[package]
+name = "ruse-static"
+description = "Static asset serving for Ruse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+futures-core.workspace = true
+http.workspace = true
+ruse.workspace = true
+serde = { workspace = true, features = ["derive"] }
+sha2.workspace = true
+specta = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+# Path-only, so it is stripped on publish: the `bundled!` docs show a build
+# script that calls it.
+ruse-static-build = { path = "../ruse-static-build" }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

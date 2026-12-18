@@ -1,0 +1,54 @@
+[package]
+name = "ruse"
+description = "A modern typesafe web framework"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["multipart"]
+# `multipart/form-data` payloads, buffered (`Multipart<T>`) or streamed
+# (`MultipartStream<T>`).
+multipart = ["dep:multer"]
+# `application/xml` bodies through `Xml<T>`.
+xml = ["dep:quick-xml"]
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+futures-channel.workspace = true
+futures-core.workspace = true
+futures-sink.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body.workspace = true
+multer = { workspace = true, optional = true }
+quick-xml = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+specta = { workspace = true, features = ["bytes1", "derive"] }
+specta-serde.workspace = true
+
+[dev-dependencies]
+futures-core.workspace = true
+futures-sink.workspace = true
+futures-util.workspace = true
+serde = { workspace = true, features = ["derive"] }
+specta = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+trybuild.workspace = true
+# Path-only, so they're stripped on publish: the crate docs show a complete
+# application served by `ruse-hyper` and documented by `ruse-openapi`.
+ruse-hyper = { path = "../ruse-hyper" }
+ruse-openapi = { path = "../ruse-openapi", features = ["scalar-cdn"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

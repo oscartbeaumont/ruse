@@ -1,0 +1,249 @@
+//! Server-only layers.
+
+use std::{
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+};
+
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Response as HttpResponse, Uri, Version};
+
+use crate::{body::Body, handler::ErasedEndpoint};
+
+/// A boxed response future a [`ServerLayer`] wraps.
+///
+/// It's the rest of the pipeline in [`ServerLayer::wrap`], and what the
+/// layer returns. A layer's future is usually `Box::pin(async move { .. })`
+/// around `next.await`.
+pub type ServerFuture = Pin<Box<dyn Future<Output = HttpResponse<Body>> + Send + 'static>>;
+
+/// The request metadata a [`ServerLayer`] sees.
+///
+/// The body and the endpoint's decoded parts are deliberately absent: a layer
+/// runs outside the typed request and never consumes the body. Method, URI,
+/// version and headers are copies taken before the request moves into the
+/// handler, because the wrapped future has to be `'static`. Extensions
+/// aren't copied.
+pub struct ServerRequest {
+    method: Method,
+    uri: Uri,
+    version: Version,
+    source: HeaderSource,
+    headers: OnceLock<HeaderMap>,
+}
+
+/// The request's headers, copied without allocating for the common small
+/// request and only turned into a `HeaderMap` when a layer asks for it.
+#[derive(Clone)]
+enum HeaderSource {
+    Inline(Option<(HeaderName, HeaderValue)>),
+    Heap(Vec<(HeaderName, HeaderValue)>),
+}
+
+impl HeaderSource {
+    fn new(headers: &HeaderMap) -> Self {
+        let mut iter = headers.iter();
+        let Some((name, value)) = iter.next() else {
+            return Self::Inline(None);
+        };
+        if iter.next().is_none() {
+            return Self::Inline(Some((name.clone(), value.clone())));
+        }
+        Self::Heap(
+            headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+        )
+    }
+
+    fn materialize(&self) -> HeaderMap {
+        match self {
+            Self::Inline(None) => HeaderMap::new(),
+            Self::Inline(Some((name, value))) => {
+                let mut map = HeaderMap::with_capacity(1);
+                map.append(name.clone(), value.clone());
+                map
+            }
+            Self::Heap(pairs) => {
+                let mut map = HeaderMap::with_capacity(pairs.len());
+                for (name, value) in pairs {
+                    map.append(name.clone(), value.clone());
+                }
+                map
+            }
+        }
+    }
+}
+
+impl Clone for ServerRequest {
+    fn clone(&self) -> Self {
+        Self {
+            method: self.method.clone(),
+            uri: self.uri.clone(),
+            version: self.version,
+            source: self.source.clone(),
+            headers: OnceLock::new(),
+        }
+    }
+}
+
+#[allow(clippy::missing_fields_in_debug)]
+impl fmt::Debug for ServerRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerRequest")
+            .field("method", &self.method)
+            .field("uri", &self.uri)
+            .field("version", &self.version)
+            .field("headers", self.headers())
+            .finish()
+    }
+}
+
+impl ServerRequest {
+    /// Copies the metadata of an incoming request.
+    pub(crate) fn new(parts: &http::request::Parts) -> Self {
+        Self {
+            method: parts.method.clone(),
+            uri: parts.uri.clone(),
+            version: parts.version,
+            source: HeaderSource::new(&parts.headers),
+            headers: OnceLock::new(),
+        }
+    }
+
+    /// The request's HTTP method.
+    pub fn method(&self) -> &Method {
+        &self.method
+    }
+
+    /// The request's URI, including its path and query.
+    pub fn uri(&self) -> &Uri {
+        &self.uri
+    }
+
+    /// The request's HTTP version.
+    pub const fn version(&self) -> Version {
+        self.version
+    }
+
+    /// The request's headers.
+    pub fn headers(&self) -> &HeaderMap {
+        self.headers.get_or_init(|| self.source.materialize())
+    }
+}
+
+/// A server-only layer wrapping each request a [`Router`](crate::Router)
+/// handles.
+///
+/// Layers are for behaviour only the server observes: tracing, logging,
+/// metrics and similar infrastructure. They never appear in an endpoint's
+/// type, the client or the `OpenAPI` document, and they cannot change what a
+/// handler receives or returns. Middleware that provides values, declares
+/// errors or reads credentials is typed instead: see
+/// [`middleware`](crate::middleware).
+///
+/// A layer receives the matched endpoint (or `None` for a `404`, `405` or
+/// fallback), the request metadata, and the rest of the pipeline as a boxed
+/// future. It returns the future to run, usually wrapping `next`.
+///
+/// Implement it for anything `Send + Sync + 'static` and add it with
+/// [`Router::layer`](crate::Router::layer). A layer can observe and change
+/// the final `http::Response`, such as adding a header, but it can't read
+/// the body of the request or the decoded parts, and what it does is
+/// invisible to the client and to `OpenAPI`. A layer that answers without
+/// awaiting `next` skips the handler.
+///
+/// # Examples
+///
+/// A layer that counts requests and records the status of each one:
+///
+/// ```
+/// use std::sync::{Arc, Mutex};
+///
+/// use ruse::{
+///     Body, Endpoint, ErasedEndpoint, Responses, Router, ServerFuture, ServerLayer, ServerRequest, StatusCode,
+/// };
+///
+/// #[derive(Clone, Default)]
+/// struct AccessLog(Arc<Mutex<Vec<String>>>);
+///
+/// impl ServerLayer for AccessLog {
+///     fn wrap(
+///         &self,
+///         endpoint: Option<&ErasedEndpoint>,
+///         request: &ServerRequest,
+///         next: ServerFuture,
+///     ) -> ServerFuture {
+///         // Copy what the future needs: it must be `'static`.
+///         let route = endpoint.map_or("-".to_owned(), |e| e.operation_id().into_owned());
+///         let path = request.uri().path().to_owned();
+///         let log = Arc::clone(&self.0);
+///         Box::pin(async move {
+///             let response = next.await;
+///             log.lock().unwrap().push(format!("{route} {path} {}", response.status()));
+///             response
+///         })
+///     }
+/// }
+///
+/// const PING: Endpoint = Endpoint::get("ping", "/ping");
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() {
+/// let log = AccessLog::default();
+/// let router = Router::new()
+///     .with(PING.handle(|_req| async { Ok(Responses::empty()) }))
+///     .layer(log.clone());
+///
+/// let get = |uri| http::Request::get(uri).body(Body::empty()).unwrap();
+/// router.handle(get("/ping")).await;
+/// router.handle(get("/missing")).await;
+///
+/// assert_eq!(
+///     *log.0.lock().unwrap(),
+///     ["ping /ping 204 No Content", "- /missing 404 Not Found"],
+/// );
+/// # }
+/// ```
+///
+/// # Scope
+///
+/// Layers added with [`Router::layer`](crate::Router::layer) apply to every
+/// endpoint of that router whatever the builder order, and to the router's
+/// own `404`, `405` and fallback responses. When the router is merged or
+/// nested, its layers apply only to its endpoints: the outer router's layers
+/// wrap them too, but the inner router no longer sees the requests that
+/// match nothing under its prefix.
+///
+/// The last layer added is the outermost: it sees the request first and the
+/// response last. A layer wraps the typed [`middleware`](crate::middleware)
+/// stack, decoding and the handler alike.
+pub trait ServerLayer: Send + Sync + 'static {
+    /// Wraps one request.
+    ///
+    /// `endpoint` is the endpoint the router matched, if any. `request` is
+    /// the request metadata and `next` runs the rest of the pipeline: the
+    /// layers added after this one, the handler, and response encoding.
+    fn wrap(
+        &self,
+        endpoint: Option<&ErasedEndpoint>,
+        request: &ServerRequest,
+        next: ServerFuture,
+    ) -> ServerFuture;
+}
+
+/// Wraps `next` in every layer, oldest first so the newest is outermost.
+pub(crate) fn wrap(
+    layers: &[Arc<dyn ServerLayer>],
+    endpoint: Option<&ErasedEndpoint>,
+    request: &ServerRequest,
+    next: ServerFuture,
+) -> ServerFuture {
+    let mut future = next;
+    for layer in layers {
+        future = layer.wrap(endpoint, request, future);
+    }
+    future
+}
